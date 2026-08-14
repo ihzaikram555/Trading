@@ -55,6 +55,10 @@ SWING_HOLD_DAYS = 10           # asumsi lama tahan untuk proyeksi funding
 SWING_FUNDING_MAX = 0.010      # biaya funding 10 hari > 1% = mahal
 ATR_PERIOD = 14
 
+# --- aturan seleksi ---
+REQUIRE_RS_AGREEMENT = True    # kandidat LONG wajib rs_7d > 0, SHORT wajib rs_7d < 0
+INVALID_TOLERANCE = 0.005      # toleransi 0,5% sebelum status INVALID dinyalakan
+
 STABLES = {"USDC", "USDT", "DAI", "FDUSD", "TUSD", "USDE", "PYUSD"}
 BENCHMARK = "BTC-USDT-SWAP"
 OKX = "https://www.okx.com"
@@ -226,6 +230,73 @@ def get_hyperliquid():
     return out
 
 
+def get_okx_funding_oi(inst_ids, tickers):
+    """
+    Fallback saat coin tidak dilisting Hyperliquid.
+
+    PENTING: fundingRate OKX SUDAH dalam basis 8 jam — JANGAN dikali 8.
+    Hyperliquid per jam (perlu x8), OKX per 8 jam (apa adanya).
+    Salah di sini bikin funding OKX terlihat 8x lebih besar.
+    """
+    # OI semua instrumen sekali panggil
+    oi_map = {}
+    d = http_get(f"{OKX}/api/v5/public/open-interest?instType=SWAP")
+    if d and d.get("code") == "0":
+        for x in d.get("data", []):
+            inst = x.get("instId", "")
+            try:
+                oi_usd = float(x.get("oiUsd") or 0)
+                if oi_usd <= 0:
+                    oi_ccy = float(x.get("oiCcy") or 0)
+                    last = tickers.get(inst, {}).get("last") or 0
+                    oi_usd = oi_ccy * last
+            except (TypeError, ValueError):
+                continue
+            if oi_usd > 0:
+                oi_map[inst] = oi_usd
+    else:
+        print("[WARN] OI OKX gagal.", file=sys.stderr)
+
+    # funding per instrumen
+    out = {}
+    total = len(inst_ids)
+    for i, inst in enumerate(inst_ids, 1):
+        if i % 25 == 0:
+            print(f"[fallback OKX] funding {i}/{total}", file=sys.stderr)
+        r = http_get(f"{OKX}/api/v5/public/funding-rate?instId={inst}")
+        time.sleep(0.11)
+        f8 = None
+        if r and r.get("code") == "0" and r.get("data"):
+            try:
+                f8 = float(r["data"][0].get("fundingRate"))
+            except (TypeError, ValueError, IndexError, KeyError):
+                f8 = None
+        base = inst.split("-")[0]
+        out[base] = {
+            "funding_8h": f8,                       # sudah basis 8 jam
+            "funding_apr": (f8 * 3 * 365) if f8 is not None else None,
+            "oi_usd": oi_map.get(inst),
+            "premium": None,
+            "src": "OKX",
+        }
+    return out
+
+
+def merge_funding(bases, inst_by_base, hl, tickers):
+    """Hyperliquid dulu; sisanya ditambal dari OKX."""
+    merged, missing = {}, []
+    for b in bases:
+        h = hl.get(b)
+        if h and h.get("funding_8h") is not None:
+            merged[b] = {**h, "src": "HL"}
+        else:
+            missing.append(inst_by_base[b])
+    if missing:
+        print(f"[fallback OKX] {len(missing)} coin tidak ada di Hyperliquid", file=sys.stderr)
+        merged.update(get_okx_funding_oi(missing, tickers))
+    return merged
+
+
 def get_supply():
     d = http_get(f"{CG}/coins/markets?vs_currency=usd&order=market_cap_desc"
                  f"&per_page=250&page=1&sparkline=false")
@@ -357,6 +428,10 @@ def run_weekly(tickers, hl, supply):
     btc_close = {datetime.fromtimestamp(c["ts"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d"):
                  c["c"] for c in btc}
 
+    bases = [c["base"] for c in cands]
+    inst_by_base = {c["base"]: c["instId"] for c in cands}
+    fund = merge_funding(bases, inst_by_base, hl, tickers)
+
     prev_oi, prev_file = load_snapshot("oi-weekly-")
     if prev_file:
         print(f"[W] baseline OI: {prev_file}", file=sys.stderr)
@@ -381,8 +456,9 @@ def run_weekly(tickers, hl, supply):
         if len(ratio) < MIN_CANDLES:
             continue
 
-        h = hl.get(c["base"], {})
+        h = fund.get(c["base"], {})
         s = supply.get(c["base"], {})
+        sr = s.get("supply_ratio")
         oi_usd = h.get("oi_usd")
         oi_prev = prev_oi.get(c["base"])
         oi_delta = (oi_usd / oi_prev - 1) if (oi_usd and oi_prev) else None
@@ -396,11 +472,13 @@ def run_weekly(tickers, hl, supply):
             "usd_30d": pct_change(usd, RS_LONG), "usd_7d": pct_change(usd, RS_SHORT),
             "higher_low": min(ratio[0:30]) > min(ratio[30:60]),
             "funding_8h": h.get("funding_8h"), "oi_usd": oi_usd,
-            "oi_delta_wow": oi_delta, "supply_ratio": s.get("supply_ratio"),
+            "oi_delta_wow": oi_delta, "supply_ratio": sr,
+            "funding_src": h.get("src"),
             "klasifikasi": classify(rs7, oi_delta, h.get("funding_8h")),
             "lolos_likuiditas": c["vol_usd"] >= MIN_VOL_USD_24H,
-            "flag_dilusi": (s.get("supply_ratio") is not None
-                            and s["supply_ratio"] < SUPPLY_RATIO_MIN),
+            # data supply hilang != aman. Ditandai eksplisit, tidak diloloskan diam-diam.
+            "supply_checked": sr is not None,
+            "flag_dilusi": (sr is not None and sr < SUPPLY_RATIO_MIN),
         })
 
     if not rows:
@@ -416,6 +494,16 @@ def run_weekly(tickers, hl, supply):
     q = max(1, len(pool) // 5)
     top, bot = pool[:q], pool[-q:]
 
+    # Kesesuaian arah: rs_30d dan rs_7d harus searah.
+    # Tanpa ini, coin yang sudah berbalik tetap terpilih
+    # (mis. rs_30d +88% tapi rs_7d -50% masih masuk kandidat LONG).
+    n_top_raw, n_bot_raw = len(top), len(bot)
+    if REQUIRE_RS_AGREEMENT:
+        top = [r for r in top if r["rs_7d"] is not None and r["rs_7d"] > 0]
+        bot = [r for r in bot if r["rs_7d"] is not None and r["rs_7d"] < 0]
+    dropped_long = n_top_raw - len(top)
+    dropped_short = n_bot_raw - len(bot)
+
     PL = {"RS_ASLI": 0, "TENTATIF": 1, "NETRAL": 2, "SQUEEZE": 3}
     PS = {"DISTRIBUSI": 0, "TENTATIF": 1, "NETRAL": 2, "KAPITULASI": 3, "SHORT_CROWDED": 4}
     longs = sorted(top, key=lambda r: (PL.get(r["klasifikasi"], 9),
@@ -425,9 +513,9 @@ def run_weekly(tickers, hl, supply):
 
     # CSV universe penuh
     fields = ["coin", "instId", "harga_usd", "vol_usd_24h", "rs_30d", "rs_7d",
-              "usd_30d", "usd_7d", "higher_low", "funding_8h", "oi_usd",
-              "oi_delta_wow", "supply_ratio", "klasifikasi",
-              "lolos_likuiditas", "flag_dilusi"]
+              "usd_30d", "usd_7d", "higher_low", "funding_8h", "funding_src",
+              "oi_usd", "oi_delta_wow", "supply_ratio", "supply_checked",
+              "klasifikasi", "lolos_likuiditas", "flag_dilusi"]
     csv_path = os.path.join(OUT_DIR, f"screener-{TODAY}.csv")
     with open(csv_path, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
@@ -451,6 +539,11 @@ def run_weekly(tickers, hl, supply):
 
     return {
         "rows": rows, "longs": longs, "shorts": shorts, "watchlist": wl,
+        "dropped_long": dropped_long, "dropped_short": dropped_short,
+        "q": q, "pool": len(pool),
+        "n_hl": sum(1 for r in rows if r.get("funding_src") == "HL"),
+        "n_okx": sum(1 for r in rows if r.get("funding_src") == "OKX"),
+        "n_no_supply": sum(1 for r in rows if not r.get("supply_checked")),
         "med_7d": median(u7) if u7 else None,
         "med_30d": median(u30) if u30 else None,
         "btc_7d": pct_change(bs, RS_SHORT), "btc_30d": pct_change(bs, RS_LONG),
@@ -498,11 +591,15 @@ def verdict_swing(funding_8h, sisi):
 
 def run_daily(watchlist, tickers, hl):
     prev_oi, prev_file = load_snapshot("oi-daily-")
+    coins = watchlist.get("coins", [])
+    fund = merge_funding([c["coin"] for c in coins],
+                         {c["coin"]: c["instId"] for c in coins}, hl, tickers)
+    same_day = watchlist.get("generated") == TODAY
     out = []
-    for w in watchlist.get("coins", []):
+    for w in coins:
         inst, base = w["instId"], w["coin"]
         t = tickers.get(inst, {})
-        h = hl.get(base, {})
+        h = fund.get(base, {})
 
         c15 = get_candles(inst, "15m", 60); time.sleep(0.1)
         c1h = get_candles(inst, "1H", 60); time.sleep(0.1)
@@ -522,12 +619,14 @@ def run_daily(watchlist, tickers, hl):
         if last and btc_now and p0 and b0 and p0 > 0 and b0 > 0:
             rs_since = (last / p0) / (btc_now / b0) - 1
 
-        if rs_since is None:
+        if same_day:
+            invalid = "baru"
+        elif rs_since is None:
             invalid = "?"
         elif w["sisi"] == "LONG":
-            invalid = "INVALID" if rs_since < 0 else "aktif"
+            invalid = "INVALID" if rs_since < -INVALID_TOLERANCE else "aktif"
         else:
-            invalid = "INVALID" if rs_since > 0 else "aktif"
+            invalid = "INVALID" if rs_since > INVALID_TOLERANCE else "aktif"
 
         oi_usd = h.get("oi_usd")
         oi_prev = prev_oi.get(base)
@@ -541,6 +640,7 @@ def run_daily(watchlist, tickers, hl):
             **w, "last": last, "atr15": a15, "atr1h": a1h, "adr": adr,
             "spread": spread, "vol_ratio": vr, "chg24": t.get("chg24"),
             "funding_8h": h.get("funding_8h"), "funding_apr": h.get("funding_apr"),
+            "funding_src": h.get("src"),
             "oi_usd": oi_usd, "oi_delta_dod": oi_d, "rs_since": rs_since,
             "status": invalid,
             "scalp": vs, "scalp_note": vsn,
@@ -631,7 +731,8 @@ def write_md(weekly, daily, prev_daily_file, glob, gainers, losers, why_weekly):
             m.append(f"| ADR 14d | {fmt(d['adr'])} | ambang day {fmt(DAY_ADR_MIN)} |")
             m.append(f"| Spread | {fmt(d['spread'],dec=3)} | maks {fmt(SPREAD_MAX,dec=3)} |")
             m.append(f"| Volume vs 20d | {fmt(d['vol_ratio'],pct=False)}x | |")
-            m.append(f"| Funding 8h | {fmt(d['funding_8h'],dec=4)} | APR {fmt(d['funding_apr'])} |")
+            m.append(f"| Funding 8h | {fmt(d['funding_8h'],dec=4)} | "
+                     f"APR {fmt(d['funding_apr'])} · sumber {d.get('funding_src') or '[N/A]'} |")
             m.append(f"| OI Δ harian | {fmt(d['oi_delta_dod'])} | |")
             m.append(f"| RS sejak seleksi | {fmt(d['rs_since'])} | vs BTC |")
             m.append("")
@@ -652,7 +753,20 @@ def write_md(weekly, daily, prev_daily_file, glob, gainers, losers, why_weekly):
         m.append(f"| BTC | {fmt(weekly['btc_7d'])} | {fmt(weekly['btc_30d'])} |")
         m.append("")
         m.append(f"Universe valid: {weekly['n_valid']} coin · "
+                 f"pool lolos gate: {weekly['pool']} · kuintil: {weekly['q']}")
+        m.append("")
+        m.append(f"Sumber funding: Hyperliquid {weekly['n_hl']} · OKX {weekly['n_okx']} · "
                  f"baseline OI: {weekly['baseline'] or '[belum ada -> TENTATIF]'}")
+        if weekly['n_no_supply']:
+            m.append("")
+            m.append(f"⚠ **{weekly['n_no_supply']} coin tanpa data supply** — lapis 4 "
+                     "tidak diperiksa untuk coin tersebut. Kolom `supply_checked` di CSV "
+                     "menandai mana saja. Verifikasi manual sebelum entry.")
+        if weekly['dropped_long'] or weekly['dropped_short']:
+            m.append("")
+            m.append(f"Syarat kesesuaian arah membuang {weekly['dropped_long']} kandidat LONG "
+                     f"(rs_7d negatif) dan {weekly['dropped_short']} kandidat SHORT "
+                     f"(rs_7d positif) dari kuintil.")
         m.append("")
         m.append("> Finalis hanya bermakna kalau return-nya di atas median universe.")
         m.append("")
@@ -683,8 +797,10 @@ def write_md(weekly, daily, prev_daily_file, glob, gainers, losers, why_weekly):
     m.append(f"- Ambang scalp: taker {fmt(SCALP_ATR15_TAKER)}, maker {fmt(SCALP_ATR15_MAKER)} "
              f"(5× fee round-trip {fmt(FEE_TAKER_RT,dec=3)} / {fmt(FEE_MAKER_RT,dec=3)}).")
     m.append(f"- Proyeksi funding swing pakai asumsi tahan {SWING_HOLD_DAYS} hari.")
-    m.append("- `INVALID` = RS vs BTC sudah berbalik sejak tanggal seleksi. "
-             "Coin keluar watchlist sampai screen mingguan berikutnya.")
+    m.append(f"- Status: `baru` = watchlist dibuat hari ini · `aktif` = arah masih sesuai · "
+             f"`INVALID` = RS vs BTC berbalik melewati toleransi {fmt(INVALID_TOLERANCE)}.")
+    m.append("- Funding OKX sudah basis 8 jam (tidak dikali 8); funding Hyperliquid per jam "
+             "dikali 8. Kolom sumber menunjukkan yang mana.")
     m.append("")
 
     path = os.path.join(OUT_DIR, f"daily-{TODAY}.md")
