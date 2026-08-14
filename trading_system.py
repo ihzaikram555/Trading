@@ -1,21 +1,18 @@
 #!/usr/bin/env python3
 """
-TRADING SYSTEM — satu script, jalan SETIAP HARI.
+TRADING SYSTEM v3 — Hyperliquid-only. Satu script, jalan SETIAP HARI.
 
-Script yang menentukan kadensi, bukan kamu.
+Perubahan besar dari v2: universe = apa yang BISA DI-TRADE di Hyperliquid.
+Semua data (universe, candle, funding, OI, spread) dari HL, karena eksekusinya
+di HL. ATR dan spread dari book OKX tidak mewakili apa yang akan dihadapi.
 
-  LAPIS W (mingguan, otomatis)  : screen 100 coin -> watchlist 3 LONG + 3 SHORT
-                                  hanya jalan kalau screen terakhir >= 7 hari lalu
-  LAPIS D (harian, selalu)      : gate kelayakan per gaya untuk watchlist
-  LAPIS M (harian, selalu)      : konteks makro singkat
+  LAPIS W (mingguan, otomatis) : screen seluruh perp HL -> watchlist 3 LONG + 3 SHORT
+  LAPIS D (harian, selalu)     : gate kelayakan per gaya + spread dari book HL
+  LAPIS M (harian, selalu)     : konteks makro
 
-Output harian: daily-YYYY-MM-DD.md   <- ini yang kamu upload ke Claude.ai
+Output harian: daily-YYYY-MM-DD.md   <- upload ke Claude.ai
 
-Snapshot OI dipisah dua jalur supaya delta mingguan tidak rusak oleh run harian:
-  oi-weekly-YYYY-MM-DD.json  -> pembanding lapis W
-  oi-daily-YYYY-MM-DD.json   -> pembanding lapis D
-
-Paksa screen ulang di luar jadwal:  python3 trading_system.py --weekly
+Paksa screen ulang:  python trading_system.py --weekly
 """
 
 import csv
@@ -23,7 +20,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from statistics import median
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -34,36 +31,45 @@ from urllib.request import Request, urlopen
 OUT_DIR = os.environ.get("SYSTEM_DIR", ".")
 NOW = datetime.now(timezone.utc)
 TODAY = NOW.strftime("%Y-%m-%d")
+NOW_MS = int(NOW.timestamp() * 1000)
+DAY_MS = 86_400_000
 
 WEEKLY_INTERVAL_DAYS = 7
-TOP_N = 100
-MIN_VOL_USD_24H = 20_000_000
+MIN_VOL_USD_24H = 5_000_000    # HL lebih kecil dari OKX; ambang diturunkan
+MIN_OI_USD = 1_000_000         # book terlalu kecil = tidak bisa dieksekusi
 MIN_CANDLES = 65
 RS_LONG, RS_SHORT = 30, 7
 SUPPLY_RATIO_MIN = 0.50
 FUNDING_8H_EXTREME = 0.0005
 OI_DELTA_BAND = 0.05
 
-# --- gate kelayakan harian ---
-FEE_TAKER_RT = 0.0011          # Bybit taker round-trip
-FEE_MAKER_RT = 0.0004          # Bybit maker round-trip
-SCALP_ATR15_TAKER = 0.0055     # 5x fee taker
-SCALP_ATR15_MAKER = 0.0020     # 5x fee maker
-DAY_ADR_MIN = 0.020            # rentang harian minimum untuk day trade
-SPREAD_MAX = 0.0005            # spread maksimum yang wajar
-SWING_HOLD_DAYS = 10           # asumsi lama tahan untuk proyeksi funding
-SWING_FUNDING_MAX = 0.010      # biaya funding 10 hari > 1% = mahal
+REQUIRE_RS_AGREEMENT = True
+INVALID_TOLERANCE = 0.005
+
+# --- gate kelayakan (fee Hyperliquid, bukan Bybit) ---
+FEE_TAKER_RT = 0.0009          # HL taker ~0,045% x2
+FEE_MAKER_RT = 0.0003          # HL maker ~0,015% x2
+SCALP_ATR15_TAKER = 0.0045     # 5x fee taker
+SCALP_ATR15_MAKER = 0.0015     # 5x fee maker
+DAY_ADR_MIN = 0.020
+SPREAD_MAX = 0.0005
+SWING_HOLD_DAYS = 10
+SWING_FUNDING_MAX = 0.010
 ATR_PERIOD = 14
 
-# --- aturan seleksi ---
-REQUIRE_RS_AGREEMENT = True    # kandidat LONG wajib rs_7d > 0, SHORT wajib rs_7d < 0
-INVALID_TOLERANCE = 0.005      # toleransi 0,5% sebelum status INVALID dinyalakan
-
-STABLES = {"USDC", "USDT", "DAI", "FDUSD", "TUSD", "USDE", "PYUSD"}
-BENCHMARK = "BTC-USDT-SWAP"
-OKX = "https://www.okx.com"
+BENCHMARK = "BTC"
 HL = "https://api.hyperliquid.xyz/info"
 CG = "https://api.coingecko.com/api/v3"
+
+# Kelas aset non-crypto yang dilisting HL (saham/ETF/komoditas tokenized).
+# Tidak dibuang — tapi benchmark dilaporkan terpisah, karena median universe
+# yang tercampur bukan patokan yang sah untuk menguji screener crypto.
+NON_CRYPTO_HINT = {
+    "XAU", "XAG", "CL", "NG", "SPX", "QQQ", "SOXL", "EWY",
+    "NVDA", "TSLA", "GOOGL", "AMD", "MU", "INTC", "MRVL", "AAOI", "NBIS",
+    "MSTR", "CRCL", "PLTR", "CRWV", "WDC", "SNDK", "SKHYNIX", "SAMSUNG",
+    "DRAM", "SPCX", "ROBO", "META", "AAPL", "MSFT", "AMZN", "COIN", "HOOD",
+}
 
 
 # ----------------------------------------------------------------------
@@ -72,7 +78,7 @@ CG = "https://api.coingecko.com/api/v3"
 def http_get(url, retries=3, timeout=20):
     for a in range(retries):
         try:
-            req = Request(url, headers={"User-Agent": "trading-system/1.0"})
+            req = Request(url, headers={"User-Agent": "trading-system/3.0"})
             with urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode())
         except (URLError, HTTPError, json.JSONDecodeError, TimeoutError) as e:
@@ -83,16 +89,16 @@ def http_get(url, retries=3, timeout=20):
     return None
 
 
-def http_post(url, payload, retries=3, timeout=20):
+def hl_post(payload, retries=3, timeout=25):
     body = json.dumps(payload).encode()
-    hdr = {"Content-Type": "application/json", "User-Agent": "trading-system/1.0"}
+    hdr = {"Content-Type": "application/json", "User-Agent": "trading-system/3.0"}
     for a in range(retries):
         try:
-            with urlopen(Request(url, data=body, headers=hdr), timeout=timeout) as r:
+            with urlopen(Request(HL, data=body, headers=hdr), timeout=timeout) as r:
                 return json.loads(r.read().decode())
         except (URLError, HTTPError, json.JSONDecodeError, TimeoutError) as e:
             if a == retries - 1:
-                print(f"[FAIL] POST {url} -> {e}", file=sys.stderr)
+                print(f"[FAIL] POST {payload.get('type')} -> {e}", file=sys.stderr)
                 return None
             time.sleep(2 * (a + 1))
     return None
@@ -113,52 +119,109 @@ def pct_change(series, n):
     return series[0] / series[n] - 1
 
 
-def parse_candles(payload):
-    """OKX candles -> list dict, index 0 = terbaru."""
-    if not payload or payload.get("code") != "0" or not payload.get("data"):
+def is_crypto(coin):
+    return coin.upper() not in NON_CRYPTO_HINT
+
+
+# ----------------------------------------------------------------------
+# HYPERLIQUID — universe
+# ----------------------------------------------------------------------
+def hl_universe():
+    """
+    metaAndAssetCtxs: satu panggilan -> semua perp + funding, OI, volume, harga.
+    funding HL adalah rate PER JAM -> dikali 8 agar sebanding basis 8 jam.
+    """
+    d = hl_post({"type": "metaAndAssetCtxs"})
+    if not isinstance(d, list) or len(d) < 2:
+        sys.exit("[ABORT] metaAndAssetCtxs gagal — tidak ada universe.")
+    meta, ctxs = d[0], d[1]
+    uni = meta.get("universe", []) if isinstance(meta, dict) else []
+    out = []
+    for m, c in zip(uni, ctxs):
+        name = m.get("name")
+        if not name or m.get("isDelisted"):
+            continue
+        try:
+            mark = float(c.get("markPx") or 0)
+            oracle = float(c.get("oraclePx") or 0)
+            prev = float(c.get("prevDayPx") or 0)
+            fh = float(c.get("funding") or 0)
+            oi = float(c.get("openInterest") or 0)
+            vlm = float(c.get("dayNtlVlm") or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if mark <= 0:
+            continue
+        out.append({
+            "coin": name.upper(),
+            "last": mark,
+            "oracle": oracle,
+            "chg24": (mark / prev - 1) if prev > 0 else None,
+            "funding_8h": fh * 8,
+            "funding_apr": fh * 24 * 365,
+            "oi_usd": oi * (oracle if oracle > 0 else mark),
+            "vol_usd": vlm,
+            "premium": (mark / oracle - 1) if oracle > 0 else None,
+            "max_lev": m.get("maxLeverage"),
+        })
+    return out
+
+
+def hl_candles(coin, interval, n_bars):
+    """Ambil n_bars terakhir. Kembali list dict, index 0 = TERBARU."""
+    ms = {"15m": 900_000, "1h": 3_600_000, "1d": DAY_MS}[interval]
+    start = NOW_MS - ms * (n_bars + 5)
+    d = hl_post({"type": "candleSnapshot",
+                 "req": {"coin": coin, "interval": interval,
+                         "startTime": start, "endTime": NOW_MS}})
+    if not isinstance(d, list) or not d:
         return None
     out = []
-    for c in payload["data"]:
+    for c in d:
         try:
-            out.append({
-                "ts": int(c[0]),
-                "o": float(c[1]), "h": float(c[2]),
-                "l": float(c[3]), "c": float(c[4]),
-                "v": float(c[5]),
-            })
-        except (TypeError, ValueError, IndexError):
+            out.append({"t": int(c["t"]), "o": float(c["o"]), "h": float(c["h"]),
+                        "l": float(c["l"]), "c": float(c["c"]), "v": float(c["v"])})
+        except (TypeError, ValueError, KeyError):
             continue
-    return out or None
+    if not out:
+        return None
+    out.sort(key=lambda x: x["t"], reverse=True)   # HL kirim terlama dulu
+    return out
 
 
-def get_candles(inst_id, bar="1D", limit=100):
-    return parse_candles(
-        http_get(f"{OKX}/api/v5/market/candles?instId={inst_id}&bar={bar}&limit={limit}"))
+def hl_spread(coin):
+    """Spread dari book HL — inilah yang benar-benar akan kamu hadapi."""
+    d = hl_post({"type": "l2Book", "coin": coin})
+    try:
+        bids, asks = d["levels"][0], d["levels"][1]
+        bid, ask = float(bids[0]["px"]), float(asks[0]["px"])
+        mid = (bid + ask) / 2
+        return ((ask - bid) / mid) if mid > 0 else None
+    except (TypeError, ValueError, KeyError, IndexError):
+        return None
 
 
+# ----------------------------------------------------------------------
+# INDIKATOR
+# ----------------------------------------------------------------------
 def atr_pct(candles, period=ATR_PERIOD):
-    """ATR(period) dibagi harga terakhir. candles index 0 = terbaru."""
     if not candles or len(candles) < period + 1:
         return None
     trs = []
     for i in range(period):
         cur, prev = candles[i], candles[i + 1]
-        tr = max(cur["h"] - cur["l"],
-                 abs(cur["h"] - prev["c"]),
-                 abs(cur["l"] - prev["c"]))
-        trs.append(tr)
+        trs.append(max(cur["h"] - cur["l"],
+                       abs(cur["h"] - prev["c"]),
+                       abs(cur["l"] - prev["c"])))
     last = candles[0]["c"]
-    if last == 0:
-        return None
-    return (sum(trs) / period) / last
+    return (sum(trs) / period) / last if last > 0 else None
 
 
 def adr_pct(daily, days=14):
-    """Rata-rata (high-low)/close harian."""
     if not daily or len(daily) < days:
         return None
-    vals = [(d["h"] - d["l"]) / d["c"] for d in daily[:days] if d["c"] > 0]
-    return sum(vals) / len(vals) if vals else None
+    v = [(d["h"] - d["l"]) / d["c"] for d in daily[:days] if d["c"] > 0]
+    return sum(v) / len(v) if v else None
 
 
 def vol_ratio(daily, days=20):
@@ -169,134 +232,8 @@ def vol_ratio(daily, days=20):
 
 
 # ----------------------------------------------------------------------
-# SUMBER DATA BERSAMA
+# SUPPLY
 # ----------------------------------------------------------------------
-def get_tickers():
-    """instId -> dict(last, bid, ask, vol_usd, chg24)."""
-    d = http_get(f"{OKX}/api/v5/market/tickers?instType=SWAP")
-    if not d or d.get("code") != "0":
-        return {}
-    out = {}
-    for t in d.get("data", []):
-        inst = t.get("instId", "")
-        if not inst.endswith("-USDT-SWAP"):
-            continue
-        try:
-            last = float(t.get("last") or 0)
-            bid = float(t.get("bidPx") or 0)
-            ask = float(t.get("askPx") or 0)
-            volccy = float(t.get("volCcy24h") or 0)
-            open24 = float(t.get("open24h") or 0)
-        except (TypeError, ValueError):
-            continue
-        if last <= 0:
-            continue
-        out[inst] = {
-            "last": last, "bid": bid, "ask": ask,
-            # volCcy24h untuk SWAP = jumlah COIN, bukan USD. Harus dikali harga.
-            "vol_usd": volccy * last,
-            "chg24": (last / open24 - 1) if open24 > 0 else None,
-            "spread": ((ask - bid) / last) if (ask > 0 and bid > 0) else None,
-        }
-    return out
-
-
-def get_hyperliquid():
-    """funding per JAM dari HL -> dinormalisasi ke basis 8 jam (x8) agar sebanding OKX."""
-    d = http_post(HL, {"type": "metaAndAssetCtxs"})
-    if not isinstance(d, list) or len(d) < 2:
-        print("[WARN] Hyperliquid gagal — funding/OI kosong.", file=sys.stderr)
-        return {}
-    meta, ctxs = d[0], d[1]
-    uni = meta.get("universe", []) if isinstance(meta, dict) else []
-    out = {}
-    for m, c in zip(uni, ctxs):
-        name = m.get("name")
-        if not name:
-            continue
-        try:
-            fh = float(c.get("funding") or 0)
-            oi = float(c.get("openInterest") or 0)
-            ox = float(c.get("oraclePx") or 0)
-            mk = float(c.get("markPx") or 0)
-        except (TypeError, ValueError, AttributeError):
-            continue
-        out[name.upper()] = {
-            "funding_8h": fh * 8,
-            "funding_apr": fh * 24 * 365,
-            "oi_usd": oi * ox,
-            "premium": (mk / ox - 1) if ox > 0 else None,
-        }
-    return out
-
-
-def get_okx_funding_oi(inst_ids, tickers):
-    """
-    Fallback saat coin tidak dilisting Hyperliquid.
-
-    PENTING: fundingRate OKX SUDAH dalam basis 8 jam — JANGAN dikali 8.
-    Hyperliquid per jam (perlu x8), OKX per 8 jam (apa adanya).
-    Salah di sini bikin funding OKX terlihat 8x lebih besar.
-    """
-    # OI semua instrumen sekali panggil
-    oi_map = {}
-    d = http_get(f"{OKX}/api/v5/public/open-interest?instType=SWAP")
-    if d and d.get("code") == "0":
-        for x in d.get("data", []):
-            inst = x.get("instId", "")
-            try:
-                oi_usd = float(x.get("oiUsd") or 0)
-                if oi_usd <= 0:
-                    oi_ccy = float(x.get("oiCcy") or 0)
-                    last = tickers.get(inst, {}).get("last") or 0
-                    oi_usd = oi_ccy * last
-            except (TypeError, ValueError):
-                continue
-            if oi_usd > 0:
-                oi_map[inst] = oi_usd
-    else:
-        print("[WARN] OI OKX gagal.", file=sys.stderr)
-
-    # funding per instrumen
-    out = {}
-    total = len(inst_ids)
-    for i, inst in enumerate(inst_ids, 1):
-        if i % 25 == 0:
-            print(f"[fallback OKX] funding {i}/{total}", file=sys.stderr)
-        r = http_get(f"{OKX}/api/v5/public/funding-rate?instId={inst}")
-        time.sleep(0.11)
-        f8 = None
-        if r and r.get("code") == "0" and r.get("data"):
-            try:
-                f8 = float(r["data"][0].get("fundingRate"))
-            except (TypeError, ValueError, IndexError, KeyError):
-                f8 = None
-        base = inst.split("-")[0]
-        out[base] = {
-            "funding_8h": f8,                       # sudah basis 8 jam
-            "funding_apr": (f8 * 3 * 365) if f8 is not None else None,
-            "oi_usd": oi_map.get(inst),
-            "premium": None,
-            "src": "OKX",
-        }
-    return out
-
-
-def merge_funding(bases, inst_by_base, hl, tickers):
-    """Hyperliquid dulu; sisanya ditambal dari OKX."""
-    merged, missing = {}, []
-    for b in bases:
-        h = hl.get(b)
-        if h and h.get("funding_8h") is not None:
-            merged[b] = {**h, "src": "HL"}
-        else:
-            missing.append(inst_by_base[b])
-    if missing:
-        print(f"[fallback OKX] {len(missing)} coin tidak ada di Hyperliquid", file=sys.stderr)
-        merged.update(get_okx_funding_oi(missing, tickers))
-    return merged
-
-
 def get_supply():
     d = http_get(f"{CG}/coins/markets?vs_currency=usd&order=market_cap_desc"
                  f"&per_page=250&page=1&sparkline=false")
@@ -317,17 +254,16 @@ def get_supply():
 # ----------------------------------------------------------------------
 # STATE
 # ----------------------------------------------------------------------
-def _snapshots(prefix):
+def _snaps(prefix):
     try:
-        fs = [f for f in os.listdir(OUT_DIR)
-              if f.startswith(prefix) and f.endswith(".json")]
+        return sorted(f for f in os.listdir(OUT_DIR)
+                      if f.startswith(prefix) and f.endswith(".json"))
     except OSError:
         return []
-    return sorted(fs)
 
 
 def load_snapshot(prefix, exclude_today=True):
-    fs = [f for f in _snapshots(prefix) if not (exclude_today and TODAY in f)]
+    fs = [f for f in _snaps(prefix) if not (exclude_today and TODAY in f)]
     if not fs:
         return {}, None
     try:
@@ -347,13 +283,13 @@ def save_snapshot(prefix, data):
 def weekly_due(force=False):
     if force:
         return True, "dipaksa via --weekly"
-    fs = _snapshots("oi-weekly-")
+    fs = _snaps("oi-weekly-")
     if not fs:
         return True, "belum pernah ada screen mingguan"
     try:
         last = datetime.strptime(fs[-1][len("oi-weekly-"):-len(".json")], "%Y-%m-%d")
     except ValueError:
-        return True, "nama snapshot mingguan tidak terbaca"
+        return True, "nama snapshot tidak terbaca"
     age = (NOW.date() - last.date()).days
     if age >= WEEKLY_INTERVAL_DAYS:
         return True, f"screen terakhir {age} hari lalu"
@@ -379,7 +315,7 @@ def save_watchlist(wl):
 
 
 # ----------------------------------------------------------------------
-# KLASIFIKASI (dua arah, mengikuti tanda rs_7d)
+# KLASIFIKASI
 # ----------------------------------------------------------------------
 def classify(rs_7d, oi_delta, funding_8h):
     if rs_7d is None:
@@ -408,45 +344,31 @@ def classify(rs_7d, oi_delta, funding_8h):
 
 
 # ======================================================================
-# LAPIS W — SCREENER MINGGUAN
+# LAPIS W
 # ======================================================================
-def run_weekly(tickers, hl, supply):
-    print("[W] menjalankan screen mingguan (100 coin) ...", file=sys.stderr)
+def run_weekly(uni, supply):
+    print(f"[W] screen {len(uni)} perp Hyperliquid ...", file=sys.stderr)
 
-    cands = []
-    for inst, t in tickers.items():
-        base = inst.split("-")[0]
-        if base in STABLES or base == "BTC":
-            continue
-        cands.append({"instId": inst, "base": base, **t})
-    cands.sort(key=lambda r: r["vol_usd"], reverse=True)
-    cands = cands[:TOP_N]
-
-    btc = get_candles(BENCHMARK, "1D", 100)
+    btc = hl_candles(BENCHMARK, "1d", 100)
     if not btc:
-        sys.exit("[ABORT] candle BTC gagal — RS tidak bisa dihitung.")
-    btc_close = {datetime.fromtimestamp(c["ts"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d"):
+        sys.exit("[ABORT] candle BTC gagal.")
+    btc_close = {datetime.fromtimestamp(c["t"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d"):
                  c["c"] for c in btc}
 
-    bases = [c["base"] for c in cands]
-    inst_by_base = {c["base"]: c["instId"] for c in cands}
-    fund = merge_funding(bases, inst_by_base, hl, tickers)
-
     prev_oi, prev_file = load_snapshot("oi-weekly-")
-    if prev_file:
-        print(f"[W] baseline OI: {prev_file}", file=sys.stderr)
-    else:
-        print("[W] belum ada baseline OI -> klasifikasi TENTATIF", file=sys.stderr)
+    print(f"[W] baseline OI: {prev_file or '[belum ada -> TENTATIF]'}", file=sys.stderr)
 
     rows = []
-    for i, c in enumerate(cands, 1):
+    for i, u in enumerate(uni, 1):
         if i % 25 == 0:
-            print(f"[W] {i}/{len(cands)}", file=sys.stderr)
-        d = get_candles(c["instId"], "1D", 100)
+            print(f"[W] {i}/{len(uni)}", file=sys.stderr)
+        if u["coin"] == BENCHMARK:
+            continue
+        d = hl_candles(u["coin"], "1d", 100)
         time.sleep(0.12)
         if not d:
             continue
-        closes = {datetime.fromtimestamp(x["ts"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d"):
+        closes = {datetime.fromtimestamp(x["t"] / 1000, tz=timezone.utc).strftime("%Y-%m-%d"):
                   x["c"] for x in d}
         common = sorted(set(closes) & set(btc_close), reverse=True)
         if len(common) < MIN_CANDLES:
@@ -456,36 +378,37 @@ def run_weekly(tickers, hl, supply):
         if len(ratio) < MIN_CANDLES:
             continue
 
-        h = fund.get(c["base"], {})
-        s = supply.get(c["base"], {})
+        s = supply.get(u["coin"], {})
         sr = s.get("supply_ratio")
-        oi_usd = h.get("oi_usd")
-        oi_prev = prev_oi.get(c["base"])
-        oi_delta = (oi_usd / oi_prev - 1) if (oi_usd and oi_prev) else None
+        oi_prev = prev_oi.get(u["coin"])
+        oi_delta = (u["oi_usd"] / oi_prev - 1) if (u["oi_usd"] and oi_prev) else None
         rs7 = pct_change(ratio, RS_SHORT)
 
         rows.append({
-            "coin": c["base"], "instId": c["instId"], "harga_usd": c["last"],
-            "btc_usd": btc_close[common[0]],
-            "vol_usd_24h": c["vol_usd"],
+            "coin": u["coin"], "harga_usd": u["last"], "btc_usd": btc_close[common[0]],
+            "vol_usd_24h": u["vol_usd"], "oi_usd": u["oi_usd"],
             "rs_30d": pct_change(ratio, RS_LONG), "rs_7d": rs7,
             "usd_30d": pct_change(usd, RS_LONG), "usd_7d": pct_change(usd, RS_SHORT),
             "higher_low": min(ratio[0:30]) > min(ratio[30:60]),
-            "funding_8h": h.get("funding_8h"), "oi_usd": oi_usd,
+            "funding_8h": u["funding_8h"], "funding_apr": u["funding_apr"],
             "oi_delta_wow": oi_delta, "supply_ratio": sr,
-            "funding_src": h.get("src"),
-            "klasifikasi": classify(rs7, oi_delta, h.get("funding_8h")),
-            "lolos_likuiditas": c["vol_usd"] >= MIN_VOL_USD_24H,
-            # data supply hilang != aman. Ditandai eksplisit, tidak diloloskan diam-diam.
+            "is_crypto": is_crypto(u["coin"]), "max_lev": u["max_lev"],
+            "klasifikasi": classify(rs7, oi_delta, u["funding_8h"]),
+            "lolos_likuiditas": (u["vol_usd"] >= MIN_VOL_USD_24H
+                                 and u["oi_usd"] >= MIN_OI_USD),
             "supply_checked": sr is not None,
             "flag_dilusi": (sr is not None and sr < SUPPLY_RATIO_MIN),
         })
 
     if not rows:
-        sys.exit("[ABORT] lapis W: tidak ada baris valid.")
+        sys.exit("[ABORT] tidak ada baris valid.")
 
-    u7 = [r["usd_7d"] for r in rows if r["usd_7d"] is not None]
-    u30 = [r["usd_30d"] for r in rows if r["usd_30d"] is not None]
+    # --- benchmark: dipisah crypto vs non-crypto ---
+    def med(key, only=None):
+        v = [r[key] for r in rows if r[key] is not None
+             and (only is None or r["is_crypto"] == only)]
+        return median(v) if v else None
+
     bs = [btc_close[k] for k in sorted(btc_close, reverse=True)]
 
     pool = [r for r in rows if r["lolos_likuiditas"]
@@ -494,15 +417,10 @@ def run_weekly(tickers, hl, supply):
     q = max(1, len(pool) // 5)
     top, bot = pool[:q], pool[-q:]
 
-    # Kesesuaian arah: rs_30d dan rs_7d harus searah.
-    # Tanpa ini, coin yang sudah berbalik tetap terpilih
-    # (mis. rs_30d +88% tapi rs_7d -50% masih masuk kandidat LONG).
-    n_top_raw, n_bot_raw = len(top), len(bot)
+    n_t, n_b = len(top), len(bot)
     if REQUIRE_RS_AGREEMENT:
         top = [r for r in top if r["rs_7d"] is not None and r["rs_7d"] > 0]
         bot = [r for r in bot if r["rs_7d"] is not None and r["rs_7d"] < 0]
-    dropped_long = n_top_raw - len(top)
-    dropped_short = n_bot_raw - len(bot)
 
     PL = {"RS_ASLI": 0, "TENTATIF": 1, "NETRAL": 2, "SQUEEZE": 3}
     PS = {"DISTRIBUSI": 0, "TENTATIF": 1, "NETRAL": 2, "KAPITULASI": 3, "SHORT_CROWDED": 4}
@@ -511,11 +429,10 @@ def run_weekly(tickers, hl, supply):
     shorts = sorted(bot, key=lambda r: (PS.get(r["klasifikasi"], 9),
                                         1 if r["higher_low"] else 0, (r["rs_30d"] or 0)))[:3]
 
-    # CSV universe penuh
-    fields = ["coin", "instId", "harga_usd", "vol_usd_24h", "rs_30d", "rs_7d",
-              "usd_30d", "usd_7d", "higher_low", "funding_8h", "funding_src",
-              "oi_usd", "oi_delta_wow", "supply_ratio", "supply_checked",
-              "klasifikasi", "lolos_likuiditas", "flag_dilusi"]
+    fields = ["coin", "harga_usd", "vol_usd_24h", "oi_usd", "rs_30d", "rs_7d",
+              "usd_30d", "usd_7d", "higher_low", "funding_8h", "funding_apr",
+              "oi_delta_wow", "supply_ratio", "supply_checked", "is_crypto",
+              "max_lev", "klasifikasi", "lolos_likuiditas", "flag_dilusi"]
     csv_path = os.path.join(OUT_DIR, f"screener-{TODAY}.csv")
     with open(csv_path, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
@@ -528,33 +445,31 @@ def run_weekly(tickers, hl, supply):
     wl = {"generated": TODAY, "coins": []}
     for r in longs + shorts:
         wl["coins"].append({
-            "coin": r["coin"], "instId": r["instId"],
-            "sisi": "LONG" if r in longs else "SHORT",
-            "price_at_selection": r["harga_usd"],
-            "btc_at_selection": r["btc_usd"],
+            "coin": r["coin"], "sisi": "LONG" if r in longs else "SHORT",
+            "price_at_selection": r["harga_usd"], "btc_at_selection": r["btc_usd"],
             "rs_30d_at_selection": r["rs_30d"],
             "klasifikasi_at_selection": r["klasifikasi"],
+            "is_crypto": r["is_crypto"],
         })
     save_watchlist(wl)
 
     return {
-        "rows": rows, "longs": longs, "shorts": shorts, "watchlist": wl,
-        "dropped_long": dropped_long, "dropped_short": dropped_short,
-        "q": q, "pool": len(pool),
-        "n_hl": sum(1 for r in rows if r.get("funding_src") == "HL"),
-        "n_okx": sum(1 for r in rows if r.get("funding_src") == "OKX"),
-        "n_no_supply": sum(1 for r in rows if not r.get("supply_checked")),
-        "med_7d": median(u7) if u7 else None,
-        "med_30d": median(u30) if u30 else None,
+        "rows": rows, "longs": longs, "shorts": shorts,
+        "med_7d_all": med("usd_7d"), "med_30d_all": med("usd_30d"),
+        "med_7d_crypto": med("usd_7d", True), "med_30d_crypto": med("usd_30d", True),
+        "med_7d_non": med("usd_7d", False), "med_30d_non": med("usd_30d", False),
         "btc_7d": pct_change(bs, RS_SHORT), "btc_30d": pct_change(bs, RS_LONG),
-        "csv": os.path.basename(csv_path),
-        "n_valid": len(rows),
+        "csv": os.path.basename(csv_path), "n_valid": len(rows),
+        "n_crypto": sum(1 for r in rows if r["is_crypto"]),
+        "pool": len(pool), "q": q,
+        "dropped_long": n_t - len(top), "dropped_short": n_b - len(bot),
+        "n_no_supply": sum(1 for r in rows if not r["supply_checked"]),
         "baseline": prev_file,
     }
 
 
 # ======================================================================
-# LAPIS D — GATE KELAYAKAN HARIAN
+# LAPIS D
 # ======================================================================
 def verdict_scalp(a15, spread):
     if a15 is None:
@@ -568,7 +483,7 @@ def verdict_scalp(a15, spread):
     return "TIDAK", f"ATR 15m {fmt(a15)} di bawah ambang maker {fmt(SCALP_ATR15_MAKER)}"
 
 
-def verdict_day(adr, a1h):
+def verdict_day(adr):
     if adr is None:
         return "?", "data ADR tidak ada"
     if adr >= DAY_ADR_MIN:
@@ -578,74 +493,64 @@ def verdict_day(adr, a1h):
 
 def verdict_swing(funding_8h, sisi):
     if funding_8h is None:
-        return "?", "funding tidak diketahui", None
-    # long bayar kalau funding positif; short bayar kalau negatif
+        return "?", "funding tidak diketahui"
     cost = funding_8h * 3 * SWING_HOLD_DAYS
     borne = cost if sisi == "LONG" else -cost
     if borne > SWING_FUNDING_MAX:
-        return "MAHAL", f"funding {SWING_HOLD_DAYS} hari ≈ {fmt(borne)} ditanggung kamu", borne
+        return "MAHAL", f"funding {SWING_HOLD_DAYS} hari ≈ {fmt(borne)} ditanggung kamu"
     if borne < 0:
-        return "OK", f"funding justru membayar kamu ≈ {fmt(-borne)}", borne
-    return "OK", f"funding {SWING_HOLD_DAYS} hari ≈ {fmt(borne)}", borne
+        return "OK", f"funding justru membayar kamu ≈ {fmt(-borne)}"
+    return "OK", f"funding {SWING_HOLD_DAYS} hari ≈ {fmt(borne)}"
 
 
-def run_daily(watchlist, tickers, hl):
+def run_daily(watchlist, uni_map):
     prev_oi, prev_file = load_snapshot("oi-daily-")
     coins = watchlist.get("coins", [])
-    fund = merge_funding([c["coin"] for c in coins],
-                         {c["coin"]: c["instId"] for c in coins}, hl, tickers)
     same_day = watchlist.get("generated") == TODAY
+    btc_now = uni_map.get(BENCHMARK, {}).get("last")
     out = []
+
     for w in coins:
-        inst, base = w["instId"], w["coin"]
-        t = tickers.get(inst, {})
-        h = fund.get(base, {})
+        coin = w["coin"]
+        u = uni_map.get(coin, {})
+        c15 = hl_candles(coin, "15m", 60); time.sleep(0.1)
+        c1h = hl_candles(coin, "1h", 60); time.sleep(0.1)
+        c1d = hl_candles(coin, "1d", 30); time.sleep(0.1)
+        spread = hl_spread(coin); time.sleep(0.1)
 
-        c15 = get_candles(inst, "15m", 60); time.sleep(0.1)
-        c1h = get_candles(inst, "1H", 60); time.sleep(0.1)
-        c1d = get_candles(inst, "1D", 30); time.sleep(0.1)
-
-        a15 = atr_pct(c15)
-        a1h = atr_pct(c1h)
-        adr = adr_pct(c1d)
-        vr = vol_ratio(c1d)
-        spread = t.get("spread")
-        last = t.get("last")
-
-        # invalidasi: RS vs BTC sejak tanggal seleksi
+        last = u.get("last")
         rs_since = None
-        btc_now = tickers.get(BENCHMARK, {}).get("last")
         p0, b0 = w.get("price_at_selection"), w.get("btc_at_selection")
         if last and btc_now and p0 and b0 and p0 > 0 and b0 > 0:
             rs_since = (last / p0) / (btc_now / b0) - 1
 
         if same_day:
-            invalid = "baru"
+            status = "baru"
         elif rs_since is None:
-            invalid = "?"
+            status = "?"
         elif w["sisi"] == "LONG":
-            invalid = "INVALID" if rs_since < -INVALID_TOLERANCE else "aktif"
+            status = "INVALID" if rs_since < -INVALID_TOLERANCE else "aktif"
         else:
-            invalid = "INVALID" if rs_since > INVALID_TOLERANCE else "aktif"
+            status = "INVALID" if rs_since > INVALID_TOLERANCE else "aktif"
 
-        oi_usd = h.get("oi_usd")
-        oi_prev = prev_oi.get(base)
+        oi_usd = u.get("oi_usd")
+        oi_prev = prev_oi.get(coin)
         oi_d = (oi_usd / oi_prev - 1) if (oi_usd and oi_prev) else None
 
+        a15, adr = atr_pct(c15), adr_pct(c1d)
         vs, vsn = verdict_scalp(a15, spread)
-        vd, vdn = verdict_day(adr, a1h)
-        vw, vwn, fcost = verdict_swing(h.get("funding_8h"), w["sisi"])
+        vd, vdn = verdict_day(adr)
+        vw, vwn = verdict_swing(u.get("funding_8h"), w["sisi"])
 
         out.append({
-            **w, "last": last, "atr15": a15, "atr1h": a1h, "adr": adr,
-            "spread": spread, "vol_ratio": vr, "chg24": t.get("chg24"),
-            "funding_8h": h.get("funding_8h"), "funding_apr": h.get("funding_apr"),
-            "funding_src": h.get("src"),
+            **w, "last": last, "atr15": a15, "atr1h": atr_pct(c1h), "adr": adr,
+            "spread": spread, "vol_ratio": vol_ratio(c1d), "chg24": u.get("chg24"),
+            "funding_8h": u.get("funding_8h"), "funding_apr": u.get("funding_apr"),
+            "premium": u.get("premium"), "max_lev": u.get("max_lev"),
             "oi_usd": oi_usd, "oi_delta_dod": oi_d, "rs_since": rs_since,
-            "status": invalid,
-            "scalp": vs, "scalp_note": vsn,
-            "day": vd, "day_note": vdn,
-            "swing": vw, "swing_note": vwn, "swing_cost": fcost,
+            "status": status,
+            "scalp": vs, "scalp_note": vsn, "day": vd, "day_note": vdn,
+            "swing": vw, "swing_note": vwn,
         })
 
     save_snapshot("oi-daily-", {r["coin"]: r["oi_usd"] for r in out if r.get("oi_usd")})
@@ -653,155 +558,121 @@ def run_daily(watchlist, tickers, hl):
 
 
 # ======================================================================
-# LAPIS M — MAKRO
+# LAPIS M
 # ======================================================================
-def run_macro(tickers):
+def run_macro(uni):
     g = http_get(f"{CG}/global")
     glob = {}
     if g and isinstance(g, dict) and "data" in g:
         d = g["data"]
-        glob = {
-            "mcap": d.get("total_market_cap", {}).get("usd"),
-            "mcap_chg": d.get("market_cap_change_percentage_24h_usd"),
-            "vol": d.get("total_volume", {}).get("usd"),
-            "btc_d": d.get("market_cap_percentage", {}).get("btc"),
-            "eth_d": d.get("market_cap_percentage", {}).get("eth"),
-        }
-    movers = sorted(
-        [{"inst": k, **v} for k, v in tickers.items()
-         if v.get("chg24") is not None and v["vol_usd"] >= MIN_VOL_USD_24H],
-        key=lambda x: x["chg24"], reverse=True)
-    return glob, movers[:5], movers[-5:]
+        glob = {"mcap": d.get("total_market_cap", {}).get("usd"),
+                "mcap_chg": d.get("market_cap_change_percentage_24h_usd"),
+                "btc_d": d.get("market_cap_percentage", {}).get("btc"),
+                "eth_d": d.get("market_cap_percentage", {}).get("eth")}
+    liq = [u for u in uni if u["chg24"] is not None and u["vol_usd"] >= MIN_VOL_USD_24H]
+    liq.sort(key=lambda x: x["chg24"], reverse=True)
+    tot_oi = sum(u["oi_usd"] for u in uni if u["oi_usd"])
+    tot_vol = sum(u["vol_usd"] for u in uni)
+    return glob, liq[:5], liq[-5:], tot_oi, tot_vol
 
 
 # ======================================================================
 # OUTPUT
 # ======================================================================
-def write_md(weekly, daily, prev_daily_file, glob, gainers, losers, why_weekly):
-    m = []
-    m.append(f"# DAILY SYSTEM — {TODAY}")
-    m.append("")
-    m.append(f"Lapis mingguan: **{'DIJALANKAN' if weekly else 'dilewati'}** — {why_weekly}")
-    m.append("")
+def write_md(weekly, daily, prev_daily, glob, gainers, losers, tot_oi, tot_vol, why, n_uni):
+    m = [f"# DAILY SYSTEM — {TODAY}", "",
+         "Venue: **Hyperliquid** · universe = seluruh perp yang bisa di-trade di sana.", "",
+         f"Lapis mingguan: **{'DIJALANKAN' if weekly else 'dilewati'}** — {why}", ""]
 
-    # ---------- makro ----------
-    m.append("## 1. KONTEKS PASAR")
-    m.append("")
+    m += ["## 1. KONTEKS PASAR", ""]
     if glob:
-        m.append("| Metrik | Nilai |")
-        m.append("|---|---|")
+        m += ["| Metrik | Nilai |", "|---|---|"]
         m.append(f"| Total Market Cap | ${glob['mcap']:,.0f} |" if glob.get("mcap") else "| Total Market Cap | [N/A] |")
         m.append(f"| Perubahan 24h | {glob['mcap_chg']:.2f}% |" if glob.get("mcap_chg") is not None else "| Perubahan 24h | [N/A] |")
         m.append(f"| BTC Dominance | {glob['btc_d']:.2f}% |" if glob.get("btc_d") else "| BTC Dominance | [N/A] |")
         m.append(f"| ETH Dominance | {glob['eth_d']:.2f}% |" if glob.get("eth_d") else "| ETH Dominance | [N/A] |")
-    else:
-        m.append("[NOT FOUND] data global CoinGecko")
-    m.append("")
-    m.append("**Top 5 naik / turun 24h (universe likuid):**")
-    m.append("")
-    m.append("| Naik | % | Turun | % |")
-    m.append("|---|---|---|---|")
+    m += ["", f"Hyperliquid: {n_uni} perp aktif · OI total ${tot_oi:,.0f} · volume 24h ${tot_vol:,.0f}", ""]
+    m += ["**Top 5 naik / turun 24h:**", "", "| Naik | % | Turun | % |", "|---|---|---|---|"]
     for a, b in zip(gainers, reversed(losers)):
-        m.append(f"| {a['inst'].split('-')[0]} | {a['chg24']*100:+.2f}% | "
-                 f"{b['inst'].split('-')[0]} | {b['chg24']*100:+.2f}% |")
+        m.append(f"| {a['coin']} | {a['chg24']*100:+.2f}% | {b['coin']} | {b['chg24']*100:+.2f}% |")
     m.append("")
 
-    # ---------- watchlist harian ----------
-    m.append("## 2. WATCHLIST — GATE KELAYAKAN HARI INI")
-    m.append("")
+    m += ["## 2. WATCHLIST — GATE KELAYAKAN HARI INI", ""]
     if not daily:
-        m.append("[TIDAK ADA WATCHLIST] jalankan `--weekly` untuk membuatnya.")
+        m.append("[TIDAK ADA WATCHLIST] jalankan `--weekly`.")
     else:
-        m.append("| Coin | Sisi | Status | SCALP | DAY | SWING |")
-        m.append("|---|---|---|---|---|---|")
+        m += ["| Coin | Sisi | Aset | Status | SCALP | DAY | SWING |",
+              "|---|---|---|---|---|---|---|"]
         for d in daily:
-            m.append(f"| {d['coin']} | {d['sisi']} | {d['status']} | "
-                     f"{d['scalp']} | {d['day']} | {d['swing']} |")
-        m.append("")
-        m.append("### Detail per coin")
-        m.append("")
+            m.append(f"| {d['coin']} | {d['sisi']} | "
+                     f"{'crypto' if d.get('is_crypto', True) else 'non-crypto'} | "
+                     f"{d['status']} | {d['scalp']} | {d['day']} | {d['swing']} |")
+        m += ["", "### Detail per coin", ""]
         for d in daily:
-            m.append(f"#### {d['coin']} — {d['sisi']} · {d['status']}")
-            m.append("")
-            m.append("| Metrik | Nilai | |")
-            m.append("|---|---|---|")
+            m += [f"#### {d['coin']} — {d['sisi']} · {d['status']}", "",
+                  "| Metrik | Nilai | |", "|---|---|---|"]
             m.append(f"| Harga | {d['last']:,.6f} | 24h {fmt(d['chg24'])} |" if d.get("last") else "| Harga | [N/A] | |")
-            m.append(f"| ATR 15m | {fmt(d['atr15'])} | ambang scalp maker {fmt(SCALP_ATR15_MAKER)} |")
+            m.append(f"| ATR 15m | {fmt(d['atr15'])} | ambang maker {fmt(SCALP_ATR15_MAKER)} |")
             m.append(f"| ATR 1H | {fmt(d['atr1h'])} | |")
             m.append(f"| ADR 14d | {fmt(d['adr'])} | ambang day {fmt(DAY_ADR_MIN)} |")
-            m.append(f"| Spread | {fmt(d['spread'],dec=3)} | maks {fmt(SPREAD_MAX,dec=3)} |")
+            m.append(f"| Spread (book HL) | {fmt(d['spread'],dec=3)} | maks {fmt(SPREAD_MAX,dec=3)} |")
             m.append(f"| Volume vs 20d | {fmt(d['vol_ratio'],pct=False)}x | |")
-            m.append(f"| Funding 8h | {fmt(d['funding_8h'],dec=4)} | "
-                     f"APR {fmt(d['funding_apr'])} · sumber {d.get('funding_src') or '[N/A]'} |")
-            m.append(f"| OI Δ harian | {fmt(d['oi_delta_dod'])} | |")
+            m.append(f"| Funding 8h | {fmt(d['funding_8h'],dec=4)} | APR {fmt(d['funding_apr'])} |")
+            m.append(f"| Premium mark/oracle | {fmt(d['premium'],dec=3)} | |")
+            m.append(f"| OI | ${d['oi_usd']:,.0f} | Δ harian {fmt(d['oi_delta_dod'])} |" if d.get("oi_usd") else "| OI | [N/A] | |")
+            m.append(f"| Leverage maks | {d.get('max_lev') or '[N/A]'}x | |")
             m.append(f"| RS sejak seleksi | {fmt(d['rs_since'])} | vs BTC |")
-            m.append("")
-            m.append(f"- **SCALP {d['scalp']}** — {d['scalp_note']}")
-            m.append(f"- **DAY {d['day']}** — {d['day_note']}")
-            m.append(f"- **SWING {d['swing']}** — {d['swing_note']}")
-            m.append("")
+            m += ["",
+                  f"- **SCALP {d['scalp']}** — {d['scalp_note']}",
+                  f"- **DAY {d['day']}** — {d['day_note']}",
+                  f"- **SWING {d['swing']}** — {d['swing_note']}", ""]
 
-    # ---------- lapis mingguan ----------
     if weekly:
-        m.append("## 3. SCREEN MINGGUAN (baru)")
-        m.append("")
-        m.append("### Benchmark — baca dulu")
-        m.append("")
-        m.append("| Metrik | 7d | 30d |")
-        m.append("|---|---|---|")
-        m.append(f"| Median universe | {fmt(weekly['med_7d'])} | {fmt(weekly['med_30d'])} |")
-        m.append(f"| BTC | {fmt(weekly['btc_7d'])} | {fmt(weekly['btc_30d'])} |")
-        m.append("")
-        m.append(f"Universe valid: {weekly['n_valid']} coin · "
-                 f"pool lolos gate: {weekly['pool']} · kuintil: {weekly['q']}")
-        m.append("")
-        m.append(f"Sumber funding: Hyperliquid {weekly['n_hl']} · OKX {weekly['n_okx']} · "
-                 f"baseline OI: {weekly['baseline'] or '[belum ada -> TENTATIF]'}")
-        if weekly['n_no_supply']:
-            m.append("")
-            m.append(f"⚠ **{weekly['n_no_supply']} coin tanpa data supply** — lapis 4 "
-                     "tidak diperiksa untuk coin tersebut. Kolom `supply_checked` di CSV "
-                     "menandai mana saja. Verifikasi manual sebelum entry.")
-        if weekly['dropped_long'] or weekly['dropped_short']:
-            m.append("")
-            m.append(f"Syarat kesesuaian arah membuang {weekly['dropped_long']} kandidat LONG "
-                     f"(rs_7d negatif) dan {weekly['dropped_short']} kandidat SHORT "
-                     f"(rs_7d positif) dari kuintil.")
-        m.append("")
-        m.append("> Finalis hanya bermakna kalau return-nya di atas median universe.")
-        m.append("")
-        for title, items in [("LONG — kuintil RS teratas", weekly["longs"]),
-                             ("SHORT — kuintil RS terbawah", weekly["shorts"])]:
-            m.append(f"### {title}")
-            m.append("")
+        w = weekly
+        m += ["## 3. SCREEN MINGGUAN (baru)", "", "### Benchmark", "",
+              "| Pembanding | 7d | 30d |", "|---|---|---|",
+              f"| Median crypto | {fmt(w['med_7d_crypto'])} | {fmt(w['med_30d_crypto'])} |",
+              f"| Median non-crypto | {fmt(w['med_7d_non'])} | {fmt(w['med_30d_non'])} |",
+              f"| Median semua | {fmt(w['med_7d_all'])} | {fmt(w['med_30d_all'])} |",
+              f"| BTC | {fmt(w['btc_7d'])} | {fmt(w['btc_30d'])} |", "",
+              "> Pakai **median crypto** untuk menilai finalis crypto, dan median non-crypto",
+              "> untuk finalis saham/komoditas. Median gabungan bisa menyesatkan kalau satu",
+              "> kelas aset bergerak jauh berbeda dari yang lain.", "",
+              f"Universe: {w['n_valid']} valid ({w['n_crypto']} crypto) · "
+              f"pool lolos gate: {w['pool']} · kuintil: {w['q']}", "",
+              f"Baseline OI: {w['baseline'] or '[belum ada -> TENTATIF]'}", ""]
+        if w["n_no_supply"]:
+            m += [f"⚠ **{w['n_no_supply']} coin tanpa data supply** — lapis 4 tidak diperiksa. "
+                  "Kolom `supply_checked` di CSV menandai mana saja.", ""]
+        if w["dropped_long"] or w["dropped_short"]:
+            m += [f"Syarat kesesuaian arah membuang {w['dropped_long']} kandidat LONG dan "
+                  f"{w['dropped_short']} kandidat SHORT dari kuintil.", ""]
+        for title, items in [("LONG — kuintil RS teratas", w["longs"]),
+                             ("SHORT — kuintil RS terbawah", w["shorts"])]:
+            m += [f"### {title}", ""]
             if not items:
-                m.append("**TIDAK ADA KANDIDAT** — hasil yang sah, bukan error.")
-                m.append("")
+                m += ["**TIDAK ADA KANDIDAT** — hasil yang sah, bukan error.", ""]
                 continue
-            m.append("| # | Coin | RS 30d | RS 7d | HL | Funding 8h | OI Δ WoW | Klasifikasi |")
-            m.append("|---|---|---|---|---|---|---|---|")
+            m += ["| # | Coin | Aset | RS 30d | RS 7d | HL | Funding 8h | OI Δ WoW | Klasifikasi |",
+                  "|---|---|---|---|---|---|---|---|---|"]
             for i, r in enumerate(items, 1):
-                m.append(f"| {i} | {r['coin']} | {fmt(r['rs_30d'])} | {fmt(r['rs_7d'])} | "
+                m.append(f"| {i} | {r['coin']} | {'crypto' if r['is_crypto'] else 'non-crypto'} | "
+                         f"{fmt(r['rs_30d'])} | {fmt(r['rs_7d'])} | "
                          f"{'ya' if r['higher_low'] else 'tidak'} | "
                          f"{fmt(r['funding_8h'],dec=4)} | {fmt(r['oi_delta_wow'])} | "
                          f"{r['klasifikasi']} |")
             m.append("")
-        m.append(f"Universe penuh: `{weekly['csv']}`")
-        m.append("")
+        m += [f"Universe penuh: `{w['csv']}`", ""]
 
-    # ---------- catatan ----------
-    m.append("## 4. CATATAN RUN")
-    m.append("")
-    m.append(f"- Baseline OI harian: {prev_daily_file or '[belum ada]'}")
-    m.append(f"- Funding Hyperliquid sudah dinormalisasi ke basis 8 jam (per jam × 8).")
-    m.append(f"- Ambang scalp: taker {fmt(SCALP_ATR15_TAKER)}, maker {fmt(SCALP_ATR15_MAKER)} "
-             f"(5× fee round-trip {fmt(FEE_TAKER_RT,dec=3)} / {fmt(FEE_MAKER_RT,dec=3)}).")
-    m.append(f"- Proyeksi funding swing pakai asumsi tahan {SWING_HOLD_DAYS} hari.")
-    m.append(f"- Status: `baru` = watchlist dibuat hari ini · `aktif` = arah masih sesuai · "
-             f"`INVALID` = RS vs BTC berbalik melewati toleransi {fmt(INVALID_TOLERANCE)}.")
-    m.append("- Funding OKX sudah basis 8 jam (tidak dikali 8); funding Hyperliquid per jam "
-             "dikali 8. Kolom sumber menunjukkan yang mana.")
-    m.append("")
+    m += ["## 4. CATATAN RUN", "",
+          f"- Baseline OI harian: {prev_daily or '[belum ada]'}",
+          "- Semua data dari Hyperliquid: universe, candle, funding, OI, spread.",
+          "- Funding HL per jam sudah dikali 8 (basis 8 jam).",
+          f"- Fee HL: taker {fmt(FEE_TAKER_RT,dec=3)} · maker {fmt(FEE_MAKER_RT,dec=3)} round-trip.",
+          f"- Ambang scalp: taker {fmt(SCALP_ATR15_TAKER)} · maker {fmt(SCALP_ATR15_MAKER)} (5× fee).",
+          f"- Gate likuiditas: volume ≥ ${MIN_VOL_USD_24H:,.0f} DAN OI ≥ ${MIN_OI_USD:,.0f}.",
+          f"- Status: `baru` = watchlist dibuat hari ini · `INVALID` = RS berbalik "
+          f"melewati toleransi {fmt(INVALID_TOLERANCE)}.", ""]
 
     path = os.path.join(OUT_DIR, f"daily-{TODAY}.md")
     with open(path, "w", encoding="utf-8") as fh:
@@ -815,33 +686,30 @@ def write_md(weekly, daily, prev_daily_file, glob, gainers, losers, why_weekly):
 def main():
     force = "--weekly" in sys.argv
     due, why = weekly_due(force)
-
-    print(f"# TRADING SYSTEM — {TODAY}", file=sys.stderr)
+    print(f"# TRADING SYSTEM v3 (Hyperliquid) — {TODAY}", file=sys.stderr)
     print(f"[cek] lapis mingguan: {'JALAN' if due else 'lewat'} ({why})", file=sys.stderr)
 
-    print("[data] tickers OKX ...", file=sys.stderr)
-    tickers = get_tickers()
-    if not tickers:
-        sys.exit("[ABORT] tickers OKX gagal.")
-    print("[data] funding + OI Hyperliquid ...", file=sys.stderr)
-    hl = get_hyperliquid()
+    print("[data] universe Hyperliquid ...", file=sys.stderr)
+    uni = hl_universe()
+    print(f"       {len(uni)} perp aktif", file=sys.stderr)
+    uni_map = {u["coin"]: u for u in uni}
 
     weekly = None
     if due:
-        supply = get_supply()
-        weekly = run_weekly(tickers, hl, supply)
+        weekly = run_weekly(uni, get_supply())
 
     wl = load_watchlist()
     if not wl:
-        sys.exit("[ABORT] watchlist tidak ada. Jalankan: python3 trading_system.py --weekly")
+        sys.exit("[ABORT] watchlist tidak ada. Jalankan: python trading_system.py --weekly")
 
     print("[D] gate kelayakan harian ...", file=sys.stderr)
-    daily, prev_daily = run_daily(wl, tickers, hl)
+    daily, prev_daily = run_daily(wl, uni_map)
 
     print("[M] konteks makro ...", file=sys.stderr)
-    glob, gainers, losers = run_macro(tickers)
+    glob, gain, lose, tot_oi, tot_vol = run_macro(uni)
 
-    path = write_md(weekly, daily, prev_daily, glob, gainers, losers, why)
+    path = write_md(weekly, daily, prev_daily, glob, gain, lose,
+                    tot_oi, tot_vol, why, len(uni))
     print(f"\nSELESAI -> {path}", file=sys.stderr)
 
 
